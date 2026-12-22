@@ -1,0 +1,705 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7243a14..a3ccefc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,6 +27,7 @@ name = "touchHLE"
+ path = "src/bin.rs"
+ 
+ [features]
++wf-audio-test = []
+ default = ["static"]
+ static = ["sdl2/bundled", "sdl2/static-link", "touchHLE_openal_soft_wrapper/static"]
+ 
+diff --git a/src/bin.rs b/src/bin.rs
+index f0c0be5..364c710 100644
+--- a/src/bin.rs
++++ b/src/bin.rs
+@@ -8,5 +8,25 @@
+ #![allow(non_snake_case)]
+ 
+ fn main() -> Result<(), String> {
++    #[cfg(target_os = "macos")]
++    if let Ok(exe) = std::env::current_exe() {
++        let contents = exe.parent().unwrap().parent().unwrap();
++        let game = contents.join("Resources/Wild_Frontier_v1.01.ipa");
++        if game.is_file() {
++            let base = contents.parent().unwrap().parent().unwrap();
++            let data = base.join("Wild Frontier Data");
++            std::fs::create_dir_all(&data).map_err(|e| format!("{}: {e}", data.display()))?;
++            let _ = std::fs::OpenOptions::new().write(true).create_new(true)
++                .open(data.join("touchHLE_options.txt"));
++            std::env::set_var("WF_MAC_DATA", &data);
++            let mut args = vec![
++                exe.display().to_string(), game.display().to_string(),
++                "--landscape-left".into(), "--scale-hack=2".into(),
++                "--preferred-languages=ko,en".into(),
++            ];
++            args.extend(std::env::args().skip(1).filter(|s| !s.starts_with("-psn_")));
++            return touchHLE::main(args.into_iter());
++        }
++    }
+     touchHLE::main(std::env::args())
+ }
+diff --git a/src/font.rs b/src/font.rs
+index e06d52a..31ad92f 100644
+--- a/src/font.rs
++++ b/src/font.rs
+@@ -149,6 +149,16 @@ impl Font {
+         Self::from_resource_file("LiberationSerif-Italic.ttf")
+     }
+     pub fn sans_regular_ja() -> Font {
++        // Use the system Chinese face locally. No system fonts are shipped.
++        #[cfg(target_os = "macos")]
++        if std::env::var_os("WF_MAC_DATA").is_some() {
++            if let Some(font) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc")
++                .ok()
++                .and_then(rusttype::Font::try_from_vec)
++            {
++                return Font { font, scale_factor: 1.125 };
++            }
++        }
+         Self::from_resource_file("NotoSansJP-Regular.otf")
+     }
+     pub fn sans_bold_ja() -> Font {
+diff --git a/src/frameworks/audio_toolbox/audio_queue.rs b/src/frameworks/audio_toolbox/audio_queue.rs
+index 2ddaee3..2af50d3 100644
+--- a/src/frameworks/audio_toolbox/audio_queue.rs
++++ b/src/frameworks/audio_toolbox/audio_queue.rs
+@@ -697,8 +697,21 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<(),
+         let mut al_source = 0;
+         unsafe {
+             context.GenSources(1, &mut al_source);
++            let error = context.GetError();
++            if error != al::AL_NO_ERROR || al_source == 0 {
++                // No channel available. Leave this queue retryable rather than
++                // using source ID 0 or aborting the entire emulated process.
++                log!("AudioQueue: OpenAL source allocation failed ({error:#x})");
++                return Err(());
++            }
+             context.Sourcef(al_source, al::AL_MAX_GAIN, volume);
+-            assert!(context.GetError() == 0);
++            let error = context.GetError();
++            if error != al::AL_NO_ERROR {
++                context.DeleteSources(1, &al_source);
++                assert_eq!(context.GetError(), al::AL_NO_ERROR);
++                log!("AudioQueue: could not set source gain ({error:#x})");
++                return Err(());
++            }
+         };
+         host_object.al_source = Some(al_source);
+     }
+@@ -937,13 +950,17 @@ pub fn AudioQueueStart(
+ 
+     assert!(in_device_start_time.is_null()); // TODO
+ 
+-    _ = prime_audio_queue(env, in_aq);
++    let primed = prime_audio_queue(env, in_aq);
+ 
+     let (state, context) =
+         State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
+ 
+     let host_object = state.audio_queues.get_mut(&in_aq).unwrap();
+ 
++    // Preserve the legacy silent fallback for unsupported formats.
++    if primed.is_err() && is_supported_audio_format(&host_object.format) {
++        return kAudioQueueErr_CannotStart;
++    }
+     host_object.is_running = AudioQueueIsRunning::Running;
+ 
+     if is_supported_audio_format(&host_object.format) {
+@@ -1131,12 +1148,19 @@ pub fn AudioQueueDispose(
+         });
+ 
+         unsafe {
++            // Each queue owns the source created in prime_audio_queue.
++            // Stopping it and clearing its buffers does not release the slot.
++            context.DeleteSources(1, &al_source);
++            assert_eq!(context.GetError(), al::AL_NO_ERROR);
+             context.DeleteBuffers(
+                 host_object.al_unused_buffers.len().try_into().unwrap(),
+                 host_object.al_unused_buffers.as_ptr(),
+             );
+             assert!(context.GetError() == 0);
+         }
++        if std::env::var_os("WF_AUDIO_TRACE").is_some() {
++            log!("AudioQueue disposed OpenAL source {al_source}");
++        }
+     }
+ 
+     ns_run_loop::remove_audio_queue(env, host_object.run_loop, in_aq);
+diff --git a/src/frameworks/avfoundation.rs b/src/frameworks/avfoundation.rs
+index e02dfae..6f3bf3c 100644
+--- a/src/frameworks/avfoundation.rs
++++ b/src/frameworks/avfoundation.rs
+@@ -20,4 +20,5 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+ #[derive(Default)]
+ pub struct State {
+     av_audio_session: av_audio_session::State,
++    player_callback: Option<crate::abi::GuestFunction>,
+ }
+diff --git a/src/frameworks/avfoundation/av_audio_player.rs b/src/frameworks/avfoundation/av_audio_player.rs
+index 61c0da3..d134066 100644
+--- a/src/frameworks/avfoundation/av_audio_player.rs
++++ b/src/frameworks/avfoundation/av_audio_player.rs
+@@ -57,11 +57,14 @@ pub const CLASSES: ClassExports = objc_classes! {
+ @implementation AVAudioPlayer: NSObject
+ 
+ + (id)allocWithZone:(NSZonePtr)_zone {
+-    let symb = "__touchHLE_AVAudioPlayerOutputBufferHelper";
+-    let hf: HostFunction = &(_touchHLE_AVAudioPlayerOutputBufferHelper as fn(&mut Environment, _, _, _) -> _);
+-    let callback = env
+-        .dyld
+-        .create_guest_function(&mut env.mem, symb, hf);
++    // The callback gets its player via in_user_data. Reuse a single
++    // guest trampoline in this environment, even across thousands of effects.
++    let slot = &mut env.framework_state.avfoundation.player_callback;
++    let callback = *slot.get_or_insert_with(|| {
++        let symb = "__touchHLE_AVAudioPlayerOutputBufferHelper";
++        let hf: HostFunction = &(_touchHLE_AVAudioPlayerOutputBufferHelper as fn(&mut Environment, _, _, _) -> _);
++        env.dyld.create_guest_function(&mut env.mem, symb, hf)
++    });
+ 
+     let host_object = Box::new(AVAudioPlayerHostObject {
+         audio_file_url: nil,
+@@ -219,6 +222,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+     assert_eq!(status, 0);
+     assert_eq!(size, env.mem.read(tmp_size_ptr));
+     let prop_size = env.mem.read(prop_size_ptr);
++    env.mem.free(prop_size_ptr.cast());
+ 
+     let (buffer_byte_size, num_packets_to_read) = derive_buffer_size(audio_desc, prop_size, 0.5);
+     env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).num_packets_to_read = num_packets_to_read;
+@@ -252,7 +256,23 @@ pub const CLASSES: ClassExports = objc_classes! {
+     env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).is_playing = true;
+ 
+     let status = AudioQueueStart(env, aq_ref, Ptr::null());
+-    assert_eq!(status, 0);
++    if status != 0 {
++        env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).is_playing = false;
++        log!("AVAudioPlayer could not start queue (status {status})");
++        return false;
++    }
++    #[cfg(feature = "wf-audio-test")]
++    if env.bundle.bundle_identifier() == "kth.kr.wildfrontier"
++        && std::env::var_os("WF_AUDIO_STRESS").is_some()
++    {
++        stress_wawa_audio(env);
++    }
++    if std::env::var_os("WF_AUDIO_TRACE").is_some() {
++        let player = env.objc.borrow::<AVAudioPlayerHostObject>(this);
++        let (url, volume) = (player.audio_file_url, player.volume);
++        let path: id = msg![env; url path];
++        log!("AudioQueue started {} volume {}", ns_string::to_rust_string(env, path), volume);
++    }
+ 
+     true
+ }
+@@ -470,3 +490,66 @@ fn _touchHLE_AVAudioPlayerOutputBufferHelper(
+         }
+     }
+ }
++
++// Trigger at the first music playback so that the normal Wawa audio context
++// and run loop exist. This block is excluded from the distributable binary.
++#[cfg(feature = "wf-audio-test")]
++fn stress_wawa_audio(env: &mut Environment) {
++    use std::sync::atomic::{AtomicBool, Ordering};
++    static ENTERED: AtomicBool = AtomicBool::new(false);
++    if ENTERED.swap(true, Ordering::Relaxed) { return; }
++    let dir = "/var/mobile/Applications/00000000-0000-0000-0000-000000000000/Wawa.app/snd";
++    let urls: Vec<id> = ["e_hero_hit.caf", "e_hs_swd.caf", "e_hero_cri.caf", "e_miss_s.caf"]
++        .iter().map(|name| {
++            let path = ns_string::from_rust_string(env, format!("{dir}/{name}"));
++            let url: id = msg_class![env; NSURL fileURLWithPath:path];
++            release(env, path);
++            url
++        }).collect();
++    let null: MutPtr<id> = Ptr::null();
++    let create = |env: &mut Environment, n: usize| {
++        let url = urls[n % urls.len()];
++        let p: id = msg_class![env; AVAudioPlayer alloc];
++        let p: id = msg![env; p initWithContentsOfURL:url error:null];
++        assert_ne!(p, nil);
++        () = msg![env; p setVolume:0.0f32];
++        p
++    };
++    eprintln!("AUDIO_STRESS music active, cycling four real game CAFs");
++    for i in 1..=2048 {
++        if i % 128 == 0 || (250..=257).contains(&i) {
++            eprintln!("AUDIO_STRESS starting effect {i}");
++        }
++        let player = create(env, i);
++        let ok: bool = msg![env; player play];
++        assert!(ok, "effect {i} failed");
++        if i % 2 == 0 {
++            () = msg![env; player stop];
++        }
++        release(env, player);
++    }
++    eprintln!("AUDIO_STRESS 2048 play/dispose cycles complete");
++    let mut active = Vec::new();
++    let mut full = false;
++    for i in 0..1024 {
++        let player = create(env, i);
++        let ok: bool = msg![env; player play];
++        if !ok {
++            release(env, player);
++            eprintln!("AUDIO_STRESS capacity reached: {} effects plus music", active.len());
++            full = true;
++            break;
++        }
++        active.push(player);
++    }
++    assert!(full && !active.is_empty());
++    for p in active { release(env, p); }
++    for i in 0..128 {
++        let player = create(env, i);
++        let ok: bool = msg![env; player play];
++        assert!(ok, "could not play after reaching capacity");
++        release(env, player);
++    }
++    eprintln!("AUDIO_STRESS PASS 128 more playbacks after capacity recovery");
++    std::process::exit(0);
++}
+diff --git a/src/frameworks/core_foundation/cf_string.rs b/src/frameworks/core_foundation/cf_string.rs
+index d763aea..65ca02e 100644
+--- a/src/frameworks/core_foundation/cf_string.rs
++++ b/src/frameworks/core_foundation/cf_string.rs
+@@ -25,6 +25,7 @@ pub type CFMutableStringRef = CFStringRef;
+ 
+ pub type CFStringEncoding = u32;
+ pub const kCFStringEncodingMacRoman: CFStringEncoding = 0;
++pub const kCFStringEncodingEUC_KR: CFStringEncoding = 0x0940;
+ pub const kCFStringEncodingASCII: CFStringEncoding = 0x600;
+ pub const kCFStringEncodingUTF8: CFStringEncoding = 0x8000100;
+ pub const kCFStringEncodingUnicode: CFStringEncoding = 0x100;
+@@ -71,6 +72,7 @@ pub fn CFStringConvertEncodingToNSStringEncoding(
+     encoding: CFStringEncoding,
+ ) -> ns_string::NSStringEncoding {
+     match encoding {
++        kCFStringEncodingEUC_KR => ns_string::NSEUCKRStringEncoding,
+         kCFStringEncodingMacRoman => ns_string::NSMacOSRomanStringEncoding,
+         kCFStringEncodingASCII => ns_string::NSASCIIStringEncoding,
+         kCFStringEncodingUTF8 => ns_string::NSUTF8StringEncoding,
+@@ -86,6 +88,7 @@ fn CFStringConvertNSStringEncodingToEncoding(
+     encoding: ns_string::NSStringEncoding,
+ ) -> CFStringEncoding {
+     match encoding {
++        ns_string::NSEUCKRStringEncoding => kCFStringEncodingEUC_KR,
+         ns_string::NSMacOSRomanStringEncoding => kCFStringEncodingMacRoman,
+         ns_string::NSASCIIStringEncoding => kCFStringEncodingASCII,
+         ns_string::NSUTF8StringEncoding => kCFStringEncodingUTF8,
+diff --git a/src/frameworks/foundation/ns_string.rs b/src/frameworks/foundation/ns_string.rs
+index 1955f2b..8c1b013 100644
+--- a/src/frameworks/foundation/ns_string.rs
++++ b/src/frameworks/foundation/ns_string.rs
+@@ -41,6 +41,8 @@ pub type NSStringEncoding = NSUInteger;
+ pub const NSASCIIStringEncoding: NSUInteger = 1;
+ pub const NSUTF8StringEncoding: NSUInteger = 4;
+ pub const NSISOLatin1StringEncoding: NSUInteger = 5;
++pub const NSMacKoreanStringEncoding: NSUInteger = 0x80000003;
++pub const NSEUCKRStringEncoding: NSUInteger = 0x80000940;
+ pub const NSShiftJISStringEncoding: NSUInteger = 8;
+ pub const NSUnicodeStringEncoding: NSUInteger = 10;
+ pub const NSWindowsCP1252StringEncoding: NSUInteger = 12;
+@@ -60,6 +62,8 @@ const C_STRING_FRIENDLY_ENCODINGS: &[NSStringEncoding] = &[
+     NSASCIIStringEncoding,
+     NSUTF8StringEncoding,
+     NSWindowsCP1252StringEncoding,
++    NSMacKoreanStringEncoding,
++    NSEUCKRStringEncoding,
+     NSMacOSRomanStringEncoding,
+     NSISOLatin1StringEncoding,
+ ];
+@@ -128,6 +132,12 @@ impl StringHostObject {
+                 assert!(!had_errors);
+                 StringHostObject::Utf8(Cow::Owned(cow.into_owned()))
+             }
++            // Wawa stores names using the KS X 1001 subset shared by
++            // Mac Korean and EUC-KR. Private Mac extensions are not used.
++            NSMacKoreanStringEncoding | NSEUCKRStringEncoding => {
++                let (text, _) = encoding_rs::EUC_KR.decode_without_bom_handling(&bytes);
++                StringHostObject::Utf8(Cow::Owned(text.into_owned()))
++            }
+             NSShiftJISStringEncoding => {
+                 let (cow, encoding_used, had_errors) = SHIFT_JIS.decode(&bytes);
+                 assert_eq!(encoding_used, SHIFT_JIS);
+@@ -1672,6 +1682,25 @@ fn data_using_encoding_lossy_inner(
+     encoding: NSStringEncoding,
+     lossy: bool,
+ ) -> id {
++    if encoding == NSEUCKRStringEncoding {
++        let text = to_rust_string(env, this);
++        // The localized bitmap font uses KS code points for Chinese glyphs.
++        // Restore those exact slots when the name field is read by Wawa.
++        let text = if env.bundle.bundle_identifier() == "kth.kr.wildfrontier" && !text.is_ascii() {
++            Cow::Owned(text.chars().map(|c| match c {
++                '克' => '궂', '里' => '옰', '斯' => '줏', '诺' => '쫴', '亚' => '잿', c => c,
++            }).collect::<String>())
++        } else {
++            text
++        };
++        let (bytes, _, had_errors) = encoding_rs::EUC_KR.encode(&text);
++        if had_errors && !lossy {
++            return nil;
++        }
++        let length: NSUInteger = bytes.len().try_into().unwrap();
++        let bytes = env.mem.alloc_and_write_cstr(&bytes);
++        return msg_class![env; NSData dataWithBytesNoCopy:(bytes.cast_void()) length:length];
++    }
+     if lossy {
+         log!(
+             "Warning: ignoring allowLossyConversion for '{}'",
+diff --git a/src/frameworks/uikit.rs b/src/frameworks/uikit.rs
+index c8e6773..81b59de 100644
+--- a/src/frameworks/uikit.rs
++++ b/src/frameworks/uikit.rs
+@@ -94,6 +94,7 @@ pub struct State {
+     ui_image: ui_image::State,
+     ui_screen: ui_screen::State,
+     ui_touch: ui_touch::State,
++    wf_manual: ui_view::ui_web_view::Manual,
+     pub ui_view: ui_view::State,
+     ui_responder: ui_responder::State,
+ }
+@@ -147,6 +148,7 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
+                     log!("Ignoring EnterDebugger event: no debugger connected.");
+                 }
+             }
++            Event::ManualScroll(delta) => ui_view::ui_web_view::scroll_manual(env, delta),
+             Event::TextInput(text_event) => {
+                 let responder = env.framework_state.uikit.ui_responder.first_responder;
+                 let class = msg![env; responder class];
+diff --git a/src/frameworks/uikit/ui_view.rs b/src/frameworks/uikit/ui_view.rs
+index b4dc3af..1f61606 100644
+--- a/src/frameworks/uikit/ui_view.rs
++++ b/src/frameworks/uikit/ui_view.rs
+@@ -777,7 +777,30 @@ pub const CLASSES: ClassExports = objc_classes! {
+         CGContextClearRect(env, context, bounds);
+     }
+     UIGraphicsPushContext(env, context);
++    // Wawa writes BGRX directly into UIKit's backing store. It never
++    // supplies alpha. Keep UIKit overlays in their own normal RGBA layers.
++    let wawa = env.bundle.bundle_identifier() == "kth.kr.wildfrontier"
++        && env.objc.get_class_name(ObjC::read_isa(this, &env.mem)) == "WawaView";
++    if wawa {
++        let (w,h,_) = crate::frameworks::core_graphics::cg_bitmap_context::get_data(&env.objc, context);
++        assert_eq!((w,h), (480,320), "Wild Frontier requires landscape at 1x device scale");
++    }
+     () = msg![env; this drawRect:bounds];
++    if wawa {
++        let (w,h,data) = crate::frameworks::core_graphics::cg_bitmap_context::get_data(&env.objc, context);
++        let pixels = env.mem.bytes_at_mut(data.cast(), w*h*4);
++        // The guest stores scanlines top-first. The compositor expects
++        // a bottom-first CGContext. Only invert Wawa's direct pixel writes.
++        let (top, bottom) = pixels.split_at_mut((w*h*2) as usize);
++        let stride = (w*4) as usize;
++        for (a,b) in top.chunks_exact_mut(stride).zip(bottom.rchunks_exact_mut(stride)) {
++            a.swap_with_slice(b);
++        }
++        for pixel in pixels.chunks_exact_mut(4) {
++            pixel.swap(0, 2);
++            pixel[3] = 255;
++        }
++    }
+     UIGraphicsPopContext(env);
+ }
+ 
+diff --git a/src/frameworks/uikit/ui_view/ui_control/ui_text_field.rs b/src/frameworks/uikit/ui_view/ui_control/ui_text_field.rs
+index e944ab6..f5b71b1 100644
+--- a/src/frameworks/uikit/ui_view/ui_control/ui_text_field.rs
++++ b/src/frameworks/uikit/ui_view/ui_control/ui_text_field.rs
+@@ -131,6 +131,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+ }
+ - (())setText:(id)text { // NSString*
+     let text_label = env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label;
++    let text = if text != nil && env.bundle.bundle_identifier() == "kth.kr.wildfrontier"
++        && to_rust_string(env, text) == "궂옰줏쫴잿" {
++        ns_string::get_static_str(env, "克里斯诺亚")
++    } else {
++        text
++    };
+     () = msg![env; text_label setText:text];
+ 
+     // This will work only if all the text changes will call setText:!
+@@ -407,7 +413,7 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
+         // TODO: refactor this to proper update() method
+         () = msg![env; text_label setText:new_text];
+         () = msg![env; text_field setNeedsDisplay];
+-        release(env, new_text);
++        // substringToIndex: returns an autoreleased object.
+     }
+ }
+ 
+diff --git a/src/frameworks/uikit/ui_view/ui_web_view.rs b/src/frameworks/uikit/ui_view/ui_web_view.rs
+index 525dc8d..a437e05 100644
+--- a/src/frameworks/uikit/ui_view/ui_web_view.rs
++++ b/src/frameworks/uikit/ui_view/ui_web_view.rs
+@@ -6,10 +6,30 @@
+ //! `UIWebView`.
+ 
+ use crate::frameworks::foundation::ns_string::to_rust_string;
+-use crate::msg;
++use crate::{msg, msg_super, Environment};
++use crate::frameworks::core_graphics::{cg_bitmap_context, CGRect};
++use crate::frameworks::uikit::ui_graphics::UIGraphicsGetCurrentContext;
++use std::io::Read;
+ use crate::objc::{id, nil, objc_classes, ClassExports};
+ use std::borrow::Cow;
+ 
++// Static raster of this IPA's bundled offline manual. No WebKit, URL fetch
++// or guest-provided script is needed. Offsets refer to 1x guest pixels.
++#[derive(Default)]
++pub(crate) struct Manual {
++    view: id,
++    rows: Vec<u8>,
++    top: usize,
++    max: usize,
++}
++pub(crate) fn scroll_manual(env: &mut Environment, delta: i32) {
++    let manual = &mut env.framework_state.uikit.wf_manual;
++    if manual.view != nil {
++        manual.top = manual.top.saturating_add_signed(delta as isize).min(manual.max);
++        let view = manual.view;
++        () = msg![env; view setNeedsDisplay];
++    }
++}
+ pub const CLASSES: ClassExports = objc_classes! {
+ 
+ (env, this, _cmd);
+@@ -27,6 +47,65 @@ pub const CLASSES: ClassExports = objc_classes! {
+ - (())setDelegate:(id)_delegate {
+     // TODO
+ }
++// The bundled offline manual is presented by the macOS host.
++- (())loadHTMLString:(id)html baseURL:(id)_base_url {
++    if html != nil && env.bundle.bundle_identifier() == "kth.kr.wildfrontier" {
++        let manual = &mut env.framework_state.uikit.wf_manual;
++        if manual.rows.is_empty() {
++            if let Ok(mut file) = crate::paths::ResourceFile::open("Manual.rgba") {
++                if file.get().read_to_end(&mut manual.rows).is_err() {
++                    manual.rows.clear();
++                }
++            }
++        }
++        let frame: CGRect = msg![env; this frame];
++        log!("Wild Frontier manual frame {:?}", frame);
++    }
++}
++
++- (())setHidden:(bool)hidden {
++    if env.bundle.bundle_identifier() == "kth.kr.wildfrontier" {
++        let manual = &mut env.framework_state.uikit.wf_manual;
++        if hidden || manual.view != this {
++            manual.top = 0;
++            manual.view = if hidden {nil} else {this};
++            env.window_mut().wf_help = !hidden;
++            if !hidden {
++                () = msg![env; this setNeedsDisplay];
++            }
++        }
++    }
++    () = msg_super![env; this setHidden:hidden];
++}
++
++- (())drawRect:(CGRect)_rect {
++    if env.bundle.bundle_identifier() != "kth.kr.wildfrontier" {
++        return;
++    }
++    let ctx = UIGraphicsGetCurrentContext(env);
++    let (w,h,data) = cg_bitmap_context::get_data(&env.objc,ctx);
++    let manual = &mut env.framework_state.uikit.wf_manual;
++    let (w,h) = (w as usize,h as usize);
++    let height = manual.rows.len() / (210*4);
++    if height < h || w < 4 || h == 0 {
++        return;
++    }
++    manual.max = height - h;
++    manual.top = manual.top.min(manual.max);
++    let pixels = env.mem.bytes_at_mut(data.cast(),(w*h*4) as u32);
++    let width = (w-2).min(210);
++    let start = (w-width)/2;
++    let knob = (h*h/height).max(8).min(h);
++    let pos = manual.top*(h-knob)/manual.max.max(1);
++    for (i,line) in pixels.rchunks_exact_mut(w*4).enumerate() {
++        let off = (manual.top+i)*210*4;
++        line[start*4..(start+width)*4].copy_from_slice(&manual.rows[off..off+width*4]);
++        if (pos..pos+knob).contains(&i) {
++            line[w*4-8..].copy_from_slice(&[128,72,34,255,128,72,34,255]);
++        }
++    }
++}
++
+ - (())loadRequest:(id)request { // NSURLRequest*
+     let url_string = if request != nil {
+         let url = msg![env; request URL];
+diff --git a/src/paths.rs b/src/paths.rs
+index d0ab20b..b6c77ec 100644
+--- a/src/paths.rs
++++ b/src/paths.rs
+@@ -113,6 +113,10 @@ pub const SANDBOX_DIR: &str = "touchHLE_sandbox";
+ /// Get a platform-specific base path needed for accessing touchHLE's
+ /// user-modifiable files. This is empty on platforms other than Android.
+ pub fn user_data_base_path() -> Cow<'static, Path> {
++    #[cfg(target_os = "macos")]
++    if let Some(data) = std::env::var_os("WF_MAC_DATA") {
++        return Cow::Owned(PathBuf::from(data));
++    }
+     #[cfg(target_os = "android")]
+     unsafe {
+         // This is an exception to the rule that SDL2 should only be used
+@@ -182,6 +186,9 @@ pub fn url_for_opening_user_data_dir() -> Result<String, String> {
+ /// doesn't exist, and populate it with templates or README files. (On other
+ /// platforms these are simply bundled with touchHLE in a ZIP file.)
+ pub fn prepopulate_user_data_dir() {
++    if std::env::var_os("WF_MAC_DATA").is_some() {
++        return;
++    }
+     if std::env::consts::OS != "android" && std::env::consts::OS != "macos" {
+         return;
+     }
+diff --git a/src/window.rs b/src/window.rs
+index d4eae99..ce8b228 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -129,6 +129,7 @@ pub enum FingerId {
+     ButtonToTouch(crate::options::Button),
+     StickToTouch,
+     DpadToTouch,
++    MacKey(sdl2::keyboard::Keycode),
+ }
+ pub type Coords = (f32, f32);
+ 
+@@ -164,6 +165,7 @@ pub enum Event {
+     /// take over.
+     EnterDebugger,
+     TextInput(TextInputEvent),
++    ManualScroll(i32),
+ }
+ 
+ pub enum BatteryState {
+@@ -215,6 +217,10 @@ pub struct Window {
+     video_ctx: sdl2::VideoSubsystem,
+     window: sdl2::video::Window,
+     event_pump: sdl2::EventPump,
++    wf_keys: HashMap<sdl2::keyboard::Keycode, Coords>,
++    wf_controls: bool,
++    pub(crate) wf_help: bool,
++    wf_editing: std::cell::Cell<bool>,
+     event_queue: VecDeque<Event>,
+     last_polled: Instant,
+     /// Separate queue for extremely high-priority events (e.g. app about to
+@@ -369,6 +375,10 @@ impl Window {
+             window,
+             event_pump,
+             event_queue: VecDeque::new(),
++            wf_keys: HashMap::new(),
++            wf_help: false,
++            wf_controls: std::env::var_os("WF_MAC_DATA").is_some(),
++            wf_editing: std::cell::Cell::new(false),
+             last_polled: Instant::now() - Duration::from_secs(1),
+             high_priority_event: None,
+             enable_event_polling: true,
+@@ -542,6 +552,87 @@ impl Window {
+                 _ => {}
+             }
+ 
++            if self.wf_controls {
++                use sdl2::keyboard::{Keycode as K, Mod};
++                match event {
++                    E::Window {win_event:sdl2::event::WindowEvent::FocusLost, ..} => {
++                        for (key, xy) in self.wf_keys.drain() {
++                            self.event_queue.push_back(Event::TouchesUp(HashMap::from([(FingerId::MacKey(key), xy)])));
++                        }
++                    }
++                    E::MouseWheel { y, .. } if self.wf_help => {
++                        self.event_queue.push_back(Event::ManualScroll(-16*y.clamp(-10,10)));
++                        continue;
++                    }
++                    E::KeyUp {keycode: Some(key), ..} => {
++                        if let Some(xy) = self.wf_keys.remove(&key) {
++                            self.event_queue.push_back(Event::TouchesUp(HashMap::from([(FingerId::MacKey(key), xy)])));
++                            continue;
++                        }
++                    }
++                    // The game's single-byte edit box should not depend on
++                    // the current macOS input method. Consume each key once.
++                    E::KeyDown {keycode: Some(key), keymod, ..}
++                        if self.wf_editing.get() && !keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD | Mod::LCTRLMOD | Mod::RCTRLMOD) => {
++                        let input = match key {
++                            K::Backspace => TextInputEvent::Backspace,
++                            K::Return | K::Escape => TextInputEvent::Return,
++                            _ => {
++                                let Ok(mut c) = u8::try_from(key.into_i32()) else { continue };
++                                if !c.is_ascii_alphanumeric() {
++                                    continue;
++                                }
++                                if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
++                                    ^ keymod.contains(Mod::CAPSMOD) {
++                                    c.make_ascii_uppercase();
++                                }
++                                TextInputEvent::Text(char::from(c).to_string())
++                            }
++                        };
++                        self.event_queue.push_back(Event::TextInput(input));
++                        continue;
++                    }
++                    E::KeyDown {keycode: Some(key), keymod, repeat, ..}
++                        if !self.wf_editing.get() && !keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD | Mod::LCTRLMOD | Mod::RCTRLMOD) => {
++                        if self.wf_help {
++                            let scroll = match key {
++                                K::Up | K::W => -24,
++                                K::Down | K::S => 24,
++                                K::PageUp | K::Left => -135,
++                                K::PageDown | K::Right => 135,
++                                _ => 0,
++                            };
++                            if scroll != 0 {
++                                self.event_queue.push_back(Event::ManualScroll(scroll));
++                                continue;
++                            }
++                        }
++                        let xy = match key {
++                            K::Up | K::W => (75., 209.),
++                            K::Left | K::A => (36., 249.),
++                            K::Down | K::S => (75., 288.),
++                            K::Right | K::D => (114., 249.),
++                            K::Space | K::Return | K::J => (429., 277.),
++                            K::Escape | K::K => (365., 290.),
++                            K::M => (22., 25.),
++                            K::Tab => (320., 295.),
++                            K::Num4 => (369., 295.),
++                            K::Num1 => (375., 248.),
++                            K::Num2 => (408., 214.),
++                            K::Num3 => (453., 210.),
++                            _ => continue,
++                        };
++                        if !repeat && !self.wf_keys.contains_key(&key) {
++                            let xy = transform_input_coords(self, xy, true);
++                            self.wf_keys.insert(key,xy);
++                            self.event_queue.push_back(Event::TouchesDown(HashMap::from([(FingerId::MacKey(key), xy)])));
++                        }
++                        continue;
++                    }
++                    E::TextInput {..} => continue,
++                    _ => {}
++                }
++            }
+             self.event_queue.push_back(match event {
+                 E::Quit { .. } => Event::Quit,
+                 E::MouseButtonDown {
+@@ -1421,12 +1512,14 @@ impl Window {
+ 
+     pub fn start_text_input(&self) {
+         assert!(self.on_main_stack);
++        self.wf_editing.set(true);
+         unsafe {
+             sdl2_sys::SDL_StartTextInput();
+         }
+     }
+     pub fn stop_text_input(&self) {
+         assert!(self.on_main_stack);
++        self.wf_editing.set(false);
+         unsafe {
+             sdl2_sys::SDL_StopTextInput();
+         }
